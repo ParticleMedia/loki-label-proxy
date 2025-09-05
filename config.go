@@ -2,9 +2,9 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -14,26 +14,25 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// OrgConfig represents the configuration for single Grafana Org users in Loki
-type OrgConfig struct {
-	Org   string                       `yaml:"org"`
-	Users map[string]map[string]string `yaml:"users"`
+// ConfigFile represents the configuration for single Grafana Org users in Loki
+type ConfigFile struct {
+	Users  map[string]map[string]string `yaml:"users"`
+	Groups map[string]map[string]string `yaml:"groups"`
 }
 
 type Config struct {
-	logger log.Logger
-	paths  *[]string
-	orgs   map[string]OrgConfig
+	logger     log.Logger
+	paths      *[]string
+	configFile *ConfigFile
 }
 
 func newConfig(paths *[]string, logger log.Logger) *Config {
 	config := &Config{
-		logger: logger,
-		paths:  paths,
-		orgs:   map[string]OrgConfig{},
+		logger:     logger,
+		paths:      paths,
+		configFile: &ConfigFile{},
 	}
 	config.watch()
-
 	return config
 }
 
@@ -63,9 +62,9 @@ func (c *Config) watch() {
 }
 
 func (c *Config) reload() {
-	orgsLoaded := map[string]bool{}
+	users := map[string]map[string]string{}
+	groups := map[string]map[string]string{}
 	for _, path := range *c.paths {
-		// could be specified a file directly, or dir with number of files. Don't recurse into subdirs
 		files := []string{path}
 		fi, _ := os.Stat(path)
 		if fi.IsDir() {
@@ -89,25 +88,20 @@ func (c *Config) reload() {
 				os.Exit(1)
 			}
 			level.Info(c.logger).Log("msg", "Loaded config", "file", file)
-			// TODO: RWMutex?
-			c.orgs[cfg.Org] = cfg
-			orgsLoaded[cfg.Org] = true
+			maps.Copy(users, cfg.Users)
+			maps.Copy(groups, cfg.Groups)
 		}
 	}
-	// Remove orgs that are no longer in the configs
-	for org := range c.orgs {
-		if _, ok := orgsLoaded[org]; !ok {
-			delete(c.orgs, org)
-		}
-	}
-	level.Debug(c.logger).Log("msg", fmt.Sprintf("Config reloaded: %v", c.orgs))
-	if len(c.orgs) == 0 {
-		level.Error(c.logger).Log("msg", "No Orgs loaded from configs, exiting")
+	c.configFile.Users = users
+	c.configFile.Groups = groups
+	level.Debug(c.logger).Log("msg", fmt.Sprintf("Config reloaded: users=%v, groups=%v", c.configFile.Users, c.configFile.Groups))
+	if len(c.configFile.Users) == 0 && len(c.configFile.Groups) == 0 {
+		level.Error(c.logger).Log("msg", "No users or groups loaded from configs, exiting")
 		os.Exit(1)
 	}
 }
 
-func loadFile(path string) (cfg OrgConfig, err error) {
+func loadFile(path string) (cfg ConfigFile, err error) {
 	content, err := os.ReadFile(path)
 	if err != nil {
 		return cfg, err
@@ -115,11 +109,8 @@ func loadFile(path string) (cfg OrgConfig, err error) {
 	if err := yaml.Unmarshal(content, &cfg); err != nil {
 		return cfg, err
 	}
-	if strings.TrimSpace(cfg.Org) == "" {
-		return cfg, fmt.Errorf("`org` must be set")
-	}
-	if _, ok := cfg.Users["default"]; !ok {
-		return cfg, fmt.Errorf("no user `default` is defined")
+	if _, ok := cfg.Groups["default"]; !ok {
+		return cfg, fmt.Errorf("no group `default` is defined in config file")
 	}
 	return cfg, nil
 }

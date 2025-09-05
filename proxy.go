@@ -216,32 +216,48 @@ func (e *Enforcer) proxyFactory(enforce string) *httputil.ReverseProxy {
 	}
 }
 
-// MODIFY THIS FUNCTION
+// Looks up user and group config using X-User-Email and X-User-Groups headers
 func (e *Enforcer) lookupUser(req *http.Request) (labels.Labels, error) {
-	org := req.Header.Get("X-Scope-OrgID")
-	if org == "" {
-		return nil, fmt.Errorf("X-Scope-OrgID header not found in request")
+	email := strings.ToLower(req.Header.Get("X-User-Email"))
+	if email == "" {
+		return nil, fmt.Errorf("X-User-Email header not found in request")
 	}
-	user := strings.ToLower(req.Header.Get("X-Grafana-User"))
-	if user == "" {
-		return nil, fmt.Errorf("X-Grafana-User header not found in request")
+
+	groupsHeader := req.Header.Get("X-User-Groups")
+	var groups []string
+	if groupsHeader != "" {
+		for _, g := range strings.Split(groupsHeader, ",") {
+			g = strings.TrimSpace(g)
+			if g != "" {
+				groups = append(groups, g)
+			}
+		}
 	}
-	if _, ok := e.config.orgs[org]; !ok {
-		return nil, fmt.Errorf("X-Scope-OrgID %s not found in configs", org)
-	}
+
 	var m map[string]string
-	if u, ok := e.config.orgs[org].Users[user]; ok {
+	var found bool = false
+	// Try user match first
+	if u, ok := e.config.configFile.Users[email]; ok {
 		m = u
-	} else if d, ok := e.config.orgs[org].Users["default"]; ok {
-		m = d
+	} else { // Try group match (first match wins for a user that has multiple groups)
+		for _, group := range groups {
+			if g, ok := e.config.configFile.Groups[group]; ok {
+				m = g
+				found = true
+				break
+			}
+		}
+		// INVARIANT: default group will always exist
+		if !found {
+			m = e.config.configFile.Groups["default"]
+		}
 	}
-	if m == nil {
-		return nil, fmt.Errorf("no user %s found in config, and no `default` defined", user)
-	}
+
 	assign := make(labels.Labels, 0, len(m))
 	for k, v := range m {
 		assign = append(assign, labels.Label{Name: k, Value: v})
 	}
+
 	return assign, nil
 }
 
