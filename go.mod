@@ -6,7 +6,6 @@ toolchain go1.24.6
 
 require (
 	github.com/fsnotify/fsnotify v1.6.0
-	github.com/go-kit/kit v0.12.0
 	github.com/go-kit/log v0.2.1
 	github.com/golang-jwt/jwt/v5 v5.3.0
 	github.com/grafana/loki v1.6.2-0.20240417221248-bf8d8cbb5f3f
@@ -18,6 +17,7 @@ require (
 )
 
 require (
+	github.com/HdrHistogram/hdrhistogram-go v1.1.2 // indirect
 	github.com/Masterminds/goutils v1.1.1 // indirect
 	github.com/Masterminds/semver/v3 v3.2.0 // indirect
 	github.com/Masterminds/sprig/v3 v3.2.3 // indirect
