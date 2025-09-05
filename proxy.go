@@ -1,35 +1,42 @@
 package main
 
 import (
+	"context"
+	"crypto/rsa"
 	"crypto/sha256"
 	"fmt"
-	"github.com/go-kit/log"
-	"github.com/go-kit/log/level"
-	"github.com/grafana/loki/pkg/logql/syntax"
-	"github.com/prometheus/prometheus/model/labels"
-	"io"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"strings"
 	"time"
+
+	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/grafana/loki/pkg/logql/syntax"
+	"github.com/lestrrat-go/jwx/jwk"
+	"github.com/prometheus/prometheus/model/labels"
 )
 
 type Enforcer struct {
-	logger      log.Logger
-	lokiUser    *string
-	lokiPass    *string
-	authUser    *string
-	authPassSha *string
-	target      *url.URL
-	config      *Config
-	proxyPass   *httputil.ReverseProxy
-	proxyQuery  *httputil.ReverseProxy
-	proxySeries *httputil.ReverseProxy
+	ctx          context.Context
+	logger       log.Logger
+	lokiUser     *string
+	lokiPass     *string
+	authUser     *string
+	authPassSha  *string
+	jwksEndpoint *string
+	ar           *jwk.AutoRefresh // Auto-refreshing JWKs endpoint wrapper
+	target       *url.URL
+	config       *Config
+	proxyPass    *httputil.ReverseProxy // Reverse proxy for requests without LogQL rewriting
+	proxyQuery   *httputil.ReverseProxy // Reverse proxy for requests with LogQL rewriting
+	proxySeries  *httputil.ReverseProxy // Reverse proxy for requests with LogQL rewriting
 }
 
-func newEnforcer(addr *string, lokiUser *string, lokiPass *string, authUser *string, authPassSha *string, cfg *Config, logger log.Logger) *Enforcer {
+func newEnforcer(ctx context.Context, addr *string, lokiUser *string, lokiPass *string, authUser *string, authPassSha *string, jwksEndpoint *string, ar *jwk.AutoRefresh, cfg *Config, logger log.Logger) *Enforcer {
 	target, err := url.Parse(*addr)
 	if err != nil {
 		level.Error(logger).Log("msg", "Unable to parse addr as url", "error", err)
@@ -38,13 +45,16 @@ func newEnforcer(addr *string, lokiUser *string, lokiPass *string, authUser *str
 	level.Info(logger).Log("msg", fmt.Sprintf("Listening on :8080, forwarding to Loki upstream: %s://%s", target.Scheme, target.Host))
 
 	e := &Enforcer{
-		target:      target,
-		lokiUser:    lokiUser,
-		lokiPass:    lokiPass,
-		authUser:    authUser,
-		authPassSha: authPassSha,
-		logger:      logger,
-		config:      cfg,
+		ctx:          ctx,
+		target:       target,
+		lokiUser:     lokiUser,
+		lokiPass:     lokiPass,
+		authUser:     authUser,
+		authPassSha:  authPassSha,
+		jwksEndpoint: jwksEndpoint,
+		ar:           ar,
+		logger:       logger,
+		config:       cfg,
 	}
 	e.proxyPass = e.proxyFactory("")
 	e.proxyQuery = e.proxyFactory("query")
@@ -54,7 +64,9 @@ func newEnforcer(addr *string, lokiUser *string, lokiPass *string, authUser *str
 
 func (e *Enforcer) NotFound(w http.ResponseWriter, r *http.Request) {
 	level.Debug(e.logger).Log("msg", "NotFound", "request", dumpReq(r, false))
-	if e.basicAuth(w, r) {
+
+	_, ok := e.OAuth(w, r)
+	if ok {
 		w.WriteHeader(http.StatusNotFound)
 	}
 }
@@ -64,13 +76,39 @@ func (e *Enforcer) Health(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (e *Enforcer) Pass(w http.ResponseWriter, r *http.Request) {
-	if e.basicAuth(w, r) {
+	level.Debug(e.logger).Log("msg", "Pass", "request", dumpReq(r, false))
+
+	claims, ok := e.OAuth(w, r)
+	if ok {
+		// Add Custom Headers for JWT Authenticated User
+		// X-User-Email
+		// X-User-Groups (comma separated)
+		r.Header.Set("X-User-Email", fmt.Sprintf("%v", claims["email"]))
+		var groups []string // Typecast []any to []string for claims["groups"]
+		for _, group := range claims["groups"].([]any) {
+			groups = append(groups, fmt.Sprintf("%v", group))
+		}
+		r.Header.Set("X-User-Groups", strings.Join(groups, ","))
+
 		e.proxyPass.ServeHTTP(w, r)
 	}
 }
 
 func (e *Enforcer) Query(w http.ResponseWriter, r *http.Request) {
-	if e.basicAuth(w, r) {
+	level.Debug(e.logger).Log("msg", "Query", "request", dumpReq(r, false))
+
+	claims, ok := e.OAuth(w, r)
+	if ok {
+		// Add Custom Headers for JWT Authenticated User
+		// X-User-Email
+		// X-User-Groups (comma separated)
+		r.Header.Set("X-User-Email", fmt.Sprintf("%v", claims["email"]))
+		var groups []string // Typecast []any to []string for claims["groups"]
+		for _, group := range claims["groups"].([]any) {
+			groups = append(groups, fmt.Sprintf("%v", group))
+		}
+		r.Header.Set("X-User-Groups", strings.Join(groups, ","))
+
 		e.proxyQuery.ServeHTTP(w, r)
 	}
 }
@@ -99,6 +137,31 @@ func (e *Enforcer) basicAuth(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
+// Enforces OAuth for every request and retrieves token claims (payload)
+func (e *Enforcer) OAuth(w http.ResponseWriter, r *http.Request) (jwt.MapClaims, bool) {
+	level.Debug(e.logger).Log("msg", fmt.Sprintf("Validating user token against OAuth endpoint: %s", *e.jwksEndpoint))
+	authToken := r.Header.Get("Authorization")
+	// Token doesn't exist
+	if authToken == "" {
+		level.Info(e.logger).Log("msg", "OAuth token not found", "request", dumpReq(r, false), "ip", r.RemoteAddr, "forwarded-for", r.Header.Get("X-Forwarded-For"))
+		w.Header().Set("WWW-Authenticate", `Bearer realm="loki", error="missing_token", error_description="A valid OAuth access token is required"`)
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return nil, false
+	} else {
+		// Validate token
+		claims, err := e.validateAuthToken(authToken)
+		if err != nil {
+			level.Info(e.logger).Log("msg", "OAuth token invalid", "request", dumpReq(r, false), "error", err, "ip", r.RemoteAddr, "forwarded-for", r.Header.Get("X-Forwarded-For"))
+			w.Header().Set("WWW-Authenticate", `Bearer realm="loki", error="invalid_token", error_description="The OAuth access token is invalid"`)
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return nil, false
+		}
+
+		level.Debug(e.logger).Log("msg", "OAuth token valid", "claims", fmt.Sprintf("%v", claims))
+		return claims, true
+	}
+}
+
 // https://github.com/golang/go/issues/34733
 // It is used to cancel the request to upstream when Director sets the X-Routing-Error header
 type roundTripperFilter struct {
@@ -112,6 +175,7 @@ func (rtf *roundTripperFilter) RoundTrip(r *http.Request) (*http.Response, error
 	return rtf.parent.RoundTrip(r)
 }
 
+// Rewrite this function to integrate customized lookup logic
 func (e *Enforcer) proxyFactory(enforce string) *httputil.ReverseProxy {
 	// based on httputil.NewSingleHostReverseProxy()
 	director := func(req *http.Request) {
@@ -152,6 +216,7 @@ func (e *Enforcer) proxyFactory(enforce string) *httputil.ReverseProxy {
 	}
 }
 
+// MODIFY THIS FUNCTION
 func (e *Enforcer) lookupUser(req *http.Request) (labels.Labels, error) {
 	org := req.Header.Get("X-Scope-OrgID")
 	if org == "" {
@@ -225,26 +290,17 @@ func dumpReq(req *http.Request, debug bool) string {
 	return fmt.Sprintf("%s %s%s%s", req.Method, req.URL.Path, d, qs)
 }
 
-// rewriteReq set/add the field enforce in GET/POST request
+// rewriteReq set/add the field enforce in GET request
 func rewriteReq(enforce string, req *http.Request, assign labels.Labels, logger log.Logger) error {
 	if enforce != "" {
-		if req.Method == "GET" {
+		switch req.Method {
+		case "GET":
 			qs := req.URL.Query()
 			if err := rewriteField(enforce, req, &qs, assign, logger); err != nil {
 				return err
 			}
 			req.URL.RawQuery = qs.Encode()
-		} else if req.Method == "POST" {
-			if err := req.ParseForm(); err != nil {
-				return err
-			}
-			if err := rewriteField(enforce, req, &req.Form, assign, logger); err != nil {
-				return err
-			}
-			data := req.Form.Encode()
-			req.Body = io.NopCloser(strings.NewReader(data))
-			req.ContentLength = int64(len(data))
-		} else {
+		default:
 			level.Error(logger).Log("msg", "unsupported method", "method", req.Method)
 			req.Header["X-Routing-Error"] = []string{fmt.Sprintf("Unsupported method %s", req.Method)}
 			return fmt.Errorf(req.Header["X-Routing-Error"][0])
@@ -279,4 +335,47 @@ func rewriteField(field string, req *http.Request, form *url.Values, assign labe
 	}
 
 	return nil
+}
+
+// Validates JWT token and returns the claims (payload)
+// Invariant: authToken is not empty
+func (e *Enforcer) validateAuthToken(authToken string) (jwt.MapClaims, error) {
+	authToken = strings.TrimSpace(authToken)
+	if !strings.HasPrefix(authToken, "Bearer ") {
+		return nil, fmt.Errorf("authorization header format unrecognized")
+	}
+
+	tokenString := strings.TrimPrefix(authToken, "Bearer ")
+
+	// Fetch Public Key from JWKS Endpoint
+	set, err := e.ar.Fetch(e.ctx, *e.jwksEndpoint)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch JWKs: %w", err)
+	}
+
+	// Parse and verify JWT
+	keyfunc := func(token *jwt.Token) (any, error) {
+		kid, ok := token.Header["kid"].(string)
+		if !ok {
+			return nil, fmt.Errorf("JWT header missing kid")
+		}
+		key, ok := set.LookupKeyID(kid)
+		if !ok {
+			return nil, fmt.Errorf("unable to find key with matching kid")
+		}
+
+		var rawKey *rsa.PublicKey
+		err := key.Raw(&rawKey)
+		if err != nil {
+			return nil, fmt.Errorf("failed to extract raw key from JWT: %w", err)
+		}
+		return rawKey, nil
+	}
+
+	token, err := jwt.Parse(tokenString, keyfunc)
+	if err != nil {
+		return nil, fmt.Errorf("failed to validate JWT: %w", err)
+	}
+
+	return token.Claims.(jwt.MapClaims), nil
 }

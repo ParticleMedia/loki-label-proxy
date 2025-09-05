@@ -1,15 +1,19 @@
 package main
 
 import (
-	"github.com/go-kit/log"
-	"github.com/go-kit/log/level"
-	"github.com/prometheus/common/version"
-	"gopkg.in/alecthomas/kingpin.v2"
+	"context"
 	"net/http"
 	"os"
+
+	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
+	"github.com/lestrrat-go/jwx/jwk"
+	"github.com/prometheus/common/version"
+	"gopkg.in/alecthomas/kingpin.v2"
 )
 
 func main() {
+	ctx := context.Background()
 	app := kingpin.New("loki-label-proxy", "Proxy to enforce LogQL stream labels").Version(version.Print("loki-label-proxy"))
 	app.HelpFlag.Short('h')
 	addr := app.Flag("addr", "Server address. Can also be set using LOKI_ADDR env var.").Default("http://localhost:3100").Envar("LOKI_ADDR").String()
@@ -17,15 +21,22 @@ func main() {
 	lokiPass := app.Flag("loki-pass", "Password for connection to Loki. Can also be set using LOKI_PASSWORD env var.").Default("").Envar("LOKI_PASSWORD").String()
 	authUser := app.Flag("auth-user", "Username for HTTP basic auth. (Enables auth to proxy itself)").Default("").String()
 	authPassSha := app.Flag("auth-pass-sha256", "sha256 of password for HTTP basic auth.").Default("").String()
+	jwksEndpoint := app.Flag("jwks-endpoint", "URL of JWKS endpoint for validating JWT tokens. If set, JWT authentication is enabled.").Default("").Envar("JWKS_ADDR").String()
 	config := app.Flag("config", "Path to config files/dirs (repeated).").Default("/configs").Strings()
 	logLevel := app.Flag("log", "Log filtering level (info, debug)").Default("info").Enum("error", "warn", "info", "debug")
 	kingpin.MustParse(app.Parse(os.Args[1:]))
+
+	// Configure auto-refreshing JWKs Endpoint
+	ar := jwk.NewAutoRefresh(ctx)
+	ar.Configure(*jwksEndpoint)
+	ar.Refresh(ctx, *jwksEndpoint) // Initial fetch to populate JWKS cache
 
 	logger := log.NewLogfmtLogger(os.Stdout)
 	logger = level.NewFilter(logger, level.Allow(level.ParseDefault(*logLevel, level.InfoValue())))
 
 	cfg := newConfig(config, logger)
-	enforcer := newEnforcer(addr, lokiUser, lokiPass, authUser, authPassSha, cfg, logger)
+
+	enforcer := newEnforcer(ctx, addr, lokiUser, lokiPass, authUser, authPassSha, jwksEndpoint, ar, cfg, logger)
 
 	http.HandleFunc("/", enforcer.NotFound)
 	http.HandleFunc("/healthz", enforcer.Health)
