@@ -2,3 +2,5 @@
 *.iml
 loki-label-proxy
 configs/
+example-config.yaml
+.env
